@@ -835,7 +835,7 @@ programStart = (*nudclPool)->GetProgram(nudclPool); // Should point to sendDCL_A
 
 **Goal:** Continuously receive isochronous data into alternating buffers (bufferA, bufferB), process the data in a callback, and potentially reuse the buffers.
 
-**Concept:** Similar structure to the send loop, but uses NuDCLReceivePacket. Callbacks are set on each receive DCL. The callback processes the buffer (e.g., copy it to application buffers, signal other threads). To reuse buffers, the callback would need to modify the *other* DCL command's buffer pointer (SetDCLRanges) and trigger a Notify on the port – this is more advanced and not fully shown here, focusing instead on the callback notification aspect. Update lists are used to refresh DCL status if needed.
+**Concept:** Similar structure to the send loop, but uses NuDCLReceivePacket. Callbacks are set on each receive DCL. The callback processes the buffer (identified via refcon) and could signal another thread. To reuse buffers, the callback would need to modify the *other* DCL command's buffer pointer (SetDCLRanges) and trigger a Notify on the port – this is more advanced and not fully shown here, focusing instead on the callback notification aspect. Update lists are used to refresh DCL status if needed.
 
 ```c
 IOVirtualRange sendChunks[3];
@@ -865,93 +865,112 @@ if (!scatterSendDCL) { /* Handle error */ }
 - The FireWire hardware/driver gathers the data from chunk1, chunk2, and chunk3 *in order* to form the single isochronous packet on the bus.
 - The same principle applies to receiving (AllocateReceivePacket) where incoming data would be scattered into the specified buffer list.
 
-## Scenario 3: Implementing Scatter/Gather
+## Scenario 4: Utilizing Update Lists for Feedback
 
-**Goal:** Send a single isochronous packet using data from multiple non-contiguous buffers.
+**Goal:** After sending a packet (sendDCL), get the execution status and the exact cycle timestamp.
 
-**Concept:** Use `AllocateSendPacket` with scatter/gather lists. This example also demonstrates using an update list to manage DCL status updates.
+**Concept:** Allocate the sendDCL. Allocate memory for status and timestamp variables. Configure sendDCL using SetDCLStatusPtr and SetDCLTimeStampPtr. Create a CFMutableSetRef containing only sendDCL. Configure sendDCL (or a subsequent DCL) to trigger an update of this set using SetDCLUpdateList. Set a callback on the *triggering* DCL. Inside the callback, the status and timestamp values can be read.
 
 ```c
-IOVirtualRange bufferList[3];*/ };
-NuDCLSendPacketRef scatterGatherDCL = NULL;
-CFMutableSetRef updateSet = NULL; */ };
-IOReturn kr;
-Pool)->AllocateSendPacket(nudclPool,
-// Assume buffers are properly allocated and point to valid memory                                      NULL,
-bufferList[0].address = /* ... */;              3, // Three buffers
-bufferList[0].length = /* ... */;                                                            &buffer1,
-bufferList[1].address = /* ... */;                                &buffer2,
-bufferList[1].length = /* ... */;er3);
-bufferList[2].address = /* ... */;
-bufferList[2].length = /* ... */;
-// --- Configure sendDCL as needed (branches, callbacks) ---
-// 1. Allocate the send DCL with scatter/gather list
-scatterGatherDCL = (*nudclPool)->AllocateSendPacket(nudclPool,
-                                                  NULL,
-                                                  3, // Three buffers
-                                                  bufferList);
-if (!scatterGatherDCL) { /* Handle error */ }
-- The actual gathering of data from the specified buffers into a single isochronous packet is handled by the FireWire hardware, controlled by the DCL program.
-- 2. Configure an update set to track this DCLcified buffers remain valid and accessible for the duration of the DCL command's execution.
+NuDCLSendPacketRef sendDCL = NULL;
+NuDCLRef           triggerDCL = NULL; // Could be sendDCL or a later one
+UInt32             dclStatus = 0;
+UInt32             dclTimestamp = 0;
+CFMutableSetRef    updateSet = NULL;
+IOReturn           kr;
+IOVirtualRange     sendBuffer = { /* ... */ };
+
+// --- Callback function ---
+void SendCompletionCallback(NuDCLRef executedDCL, void* refcon) {
+    // This callback runs *after* triggerDCL executed AND
+    // the DCLs in its update list (sendDCL in this case) have been updated.
+
+    printf("Send DCL completed.\n");
+    printf("  Hardware Status: 0x%08X\n", dclStatus);
+    printf("  Timestamp:       0x%08X\n", dclTimestamp);
+
+    // Check dclStatus for errors (ack_complete means success)
+}
+
+// --- Main setup ---
+// 1. Allocate the send DCL
+sendDCL = (*nudclPool)->AllocateSendPacket(nudclPool, NULL, 1, &sendBuffer);
+if (!sendDCL) { /* Handle error */ }
+
+// 2. Set status and timestamp pointers for sendDCL
+kr = (*nudclPool)->SetDCLStatusPtr((NuDCLRef)sendDCL, &dclStatus);
+kr = (*nudclPool)->SetDCLTimeStampPtr((NuDCLRef)sendDCL, &dclTimestamp);
+
+// 3. Create the update set containing sendDCL
 updateSet = CFSetCreateMutable(kCFAllocatorDefault, 0, NULL);
-CFSetAddValue(updateSet, (const void*)scatterGatherDCL);g-update-lists-for-feedback}
+if (!updateSet) { /* Handle error */ }
+CFSetAddValue(updateSet, (const void*)sendDCL);
 
-// 3. Set the update list on the DCL**Goal:** After sending a packet (sendDCL), get the execution status and the exact cycle timestamp.
-kr = (*nudclPool)->SetDCLUpdateList(scatterGatherDCL, updateSet);
-if (kr != kIOReturnSuccess) { /* Handle error */ }timestamp variables. Configure sendDCL using SetDCLStatusPtr and SetDCLTimeStampPtr. Create a CFMutableSetRef containing only sendDCL. Configure sendDCL (or a subsequent DCL) to trigger an update of this set using SetDCLUpdateList. Set a callback on the *triggering* DCL. Inside the callback, the status and timestamp values can be read.
+// 4. Set the update list on the trigger DCL.
+//    For simplicity, let's make sendDCL trigger its own update.
+triggerDCL = (NuDCLRef)sendDCL;
+kr = (*nudclPool)->SetDCLUpdateList(triggerDCL, updateSet); // Pool consumes set reference
+if (kr != kIOReturnSuccess) { /* Handle error */ }
+updateSet = NULL; // Avoid dangling pointer
 
-// 4. Configure the rest of the DCL (branches, callbacks, etc.)```c
+// 5. Set the callback on the trigger DCL
+kr = (*nudclPool)->SetDCLCallback(triggerDCL, SendCompletionCallback);
+if (kr != kIOReturnSuccess) { /* Handle error */ }
 
-// --- Associate with port and channel ---a later one
+// --- Configure branches (e.g., loop or terminate) ---
+// --- Associate with port and channel ---
 
-// --- Remember to release updateSet when done ---
+// --- Remember CFRelease(updateSet) if allocated but not consumed ---
 ```
 
-**Notes:**on the Mac running the code) for an isochronous data stream. It acts as either a **talker** (sending data) or a **listener** (receiving data).
-the `IOFireWireLibDeviceRef` (e.g., `CreateLocalIsochPort`), typically requiring the starting `DCLCommand*` of the NuDCL program (obtained via `IOFireWireNuDCLPoolInterface::GetProgram()`) during creation.
-- The key is that the updateSet tells the system *which* DCLs need to have their status/timestamp refreshed when the *trigger* DCL executes.
-- The callback on the trigger DCL is a convenient place to *read* these updated values, as the update mechanism completes just before the callback runs.m during its creation. It holds the context for executing that program.
-ory (`kFWDCLModifyNotification`) or that their status/timestamp needs to be refreshed from the hardware (`kFWDCLUpdateNotification`).
-# Key I/O Kit Interfaces {#key-io-kit-interfaces}    *   **Lifecycle:** Needs to be properly stopped (via the channel) and released (`Release()`). Provides the `SetFinalizeCallback()` method to ensure all operations are complete before final cleanup.
+**Notes:**
+
+- The key is that the updateSet tells the system *which* DCLs need their status/timestamp memory updated when the *trigger* DCL executes.
+- The callback on the trigger DCL is a convenient place to *read* these updated values, as the update mechanism completes just before the callback runs.
+
+**Notes:**
+
+- The key is that the updateSet tells the system *which* DCLs need their status/timestamp memory updated when the *trigger* DCL executes.
+- The callback on the trigger DCL is a convenient place to *read* these updated values, as the update mechanism completes just before the callback runs.
+
+# Key I/O Kit Interfaces
 
 While this guide focuses on the `IOFireWireNuDCLPoolInterface` for building isochronous data stream programs, understanding how NuDCL interacts with other key interfaces within the I/O Kit FireWire Family is essential for successful implementation. This chapter provides a brief overview of the most relevant interfaces.
 
-## `IOFireWireDevice` {#91-iofirewiredevice}e bus. It acts as the primary coordinator for an isochronous stream.
-*   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateIsochChannel`).
+## `IOFireWireDevice`
+
 *   **Role:** Represents a FireWire device in the I/O Kit registry, discovered and managed by the `IOFireWireFamily.kext`. This could be a peripheral device or, importantly for local isochronous operations, the Mac's own FireWire host controller interface.
-*   **Obtaining:** Typically found using I/O Kit matching functions (e.g., `IOServiceGetMatchingServices` with appropriate matching dictionaries).    *   **Port Management:** You add your `IOFireWireLocalIsochPortInterface` (and potentially representations of remote ports) to the channel using `SetTalker()` or `AddListener()`.
-*   **Interaction with NuDCL:** The `IOFireWireDevice` user client interface (specifically, an `IOFireWireLibDeviceRef` obtained via `QueryInterface`) is the **factory** for the `IOFireWireNuDCLPoolInterface`. You *must* obtain the device interface first and then query it to get the NuDCL pool interface needed to start building your DCL program.e bus Isochronous Resource Manager (IRM) to allocate the required bandwidth and a specific channel number for the stream.
-*   **Other Functions:** Provides access to many other FireWire functionalities like asynchronous transactions, bus resets, topology information, and configuration ROM access, as well as being the factory for isochronous port interfaces.    *   **Execution Control:** Provides the `AllocateChannel()`, `Start()`, `Stop()`, and `ReleaseChannel()` methods which synchronize the setup, execution, and teardown across all ports associated with that channel. Calling `Start()` on the channel effectively starts the execution of the NuDCL program(s) associated with its port(s).
+*   **Obtaining:** Typically found using I/O Kit matching functions (e.g., `IOServiceGetMatchingServices` with appropriate matching dictionaries).
+*   **Interaction with NuDCL:** The `IOFireWireDevice` user client interface (specifically, an `IOFireWireLibDeviceRef` obtained via `QueryInterface`) is the **factory** for the `IOFireWireNuDCLPoolInterface`. You *must* obtain the device interface first and then query it to get the NuDCL pool interface needed to start building your DCL program.
+*   **Other Functions:** Provides access to many other FireWire functionalities like asynchronous transactions, bus resets, topology information, and configuration ROM access, as well as being the factory for isochronous port interfaces.
 
-## `IOFireWireLocalIsochPortInterface` {#92-iofirewirelocalisochportinterface}In summary, you use the `IOFireWireDevice` to get the `IOFireWireNuDCLPoolInterface`. You use the pool to build the NuDCL program. You associate this program with an `IOFireWireLocalIsochPortInterface` (also obtained via the device). You add the port to an `IOFireWireIsochChannelInterface` (obtained via the device). You control the stream execution via the channel, and you notify the port about dynamic changes or update requests related to the NuDCL program.
+## `IOFireWireLocalIsochPortInterface`
 
-*   **Role:** Represents a **local endpoint** (on the Mac running the code) for an isochronous data stream. It acts as either a **talker** (sending data) or a **listener** (receiving data).# Chapter 10: Debugging and Troubleshooting {#debugging-and-troubleshooting}
+*   **Role:** Represents a **local endpoint** (on the Mac running the code) for an isochronous data stream. It acts as either a **talker** (sending data) or a **listener** (receiving data).
 *   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateLocalIsochPort`), typically requiring the starting `DCLCommand*` of the NuDCL program (obtained via `IOFireWireNuDCLPoolInterface::GetProgram()`) during creation.
-*   **Interaction with NuDCL:**es common problems developers might encounter.
+*   **Interaction with NuDCL:**
     *   **Association:** This interface is directly associated with a specific NuDCL program during its creation. It holds the context for executing that program.
     *   **Dynamic Modification/Updates:** The crucial `Notify()` method resides on this interface. You call `Notify()` on the *port* to signal that NuDCL commands (managed by the pool) have been modified in memory (`kFWDCLModifyNotification`) or that their status/timestamp needs to be refreshed from the hardware (`kFWDCLUpdateNotification`).
     *   **Lifecycle:** Needs to be properly stopped (via the channel) and released (`Release()`). Provides the `SetFinalizeCallback()` method to ensure all operations are complete before final cleanup.
 
-## `IOFireWireIsochChannelInterface` {#93-iofirewireisochchannelinterface}
+## `IOFireWireIsochChannelInterface`
 
-*   **Role:** Represents and manages a specific isochronous **channel** (0-63) on a FireWire bus. It acts as the primary coordinator for an isochronous stream.program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-*   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateIsochChannel`). or starting the channel. It helps verify:
-*   **Interaction with NuDCL (Indirect):** While it doesn't directly interact with NuDCL commands, it's essential for managing the port that *does* execute the NuDCL program.        *   The sequential linking of commands.
+*   **Role:** Represents and manages a specific isochronous **channel** (0-63) on a FireWire bus. It acts as the primary coordinator for an isochronous stream.
+*   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateIsochChannel`).
+*   **Interaction with NuDCL (Indirect):** While it doesn't directly interact with NuDCL commands, it's essential for managing the port that *does* execute the NuDCL program.
     *   **Port Management:** You add your `IOFireWireLocalIsochPortInterface` (and potentially representations of remote ports) to the channel using `SetTalker()` or `AddListener()`.
-    *   **Resource Management:** Responsible for interacting with the bus Isochronous Resource Manager (IRM) to allocate the required bandwidth and a specific channel number for the stream.        *   The types of commands allocated.
-    *   **Execution Control:** Provides the `AllocateChannel()`, `Start()`, `Stop()`, and `ReleaseChannel()` methods which synchronize the setup, execution, and teardown across all ports associated with that channel. Calling `Start()` on the channel effectively starts the execution of the NuDCL program(s) associated with its port(s).sses/sizes visible at that time).
-    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
+    *   **Resource Management:** Responsible for interacting with the bus Isochronous Resource Manager (IRM) to allocate the required bandwidth and a specific channel number for the stream.
+    *   **Execution Control:** Provides the `AllocateChannel()`, `Start()`, `Stop()`, and `ReleaseChannel()` methods which synchronize the setup, execution, and teardown across all ports associated with that channel. Calling `Start()` on the channel effectively starts the execution of the NuDCL program(s) associated with its port(s).
+
 In summary, you use the `IOFireWireDevice` to get the `IOFireWireNuDCLPoolInterface`. You use the pool to build the NuDCL program. You associate this program with an `IOFireWireLocalIsochPortInterface` (also obtained via the device). You add the port to an `IOFireWireIsochChannelInterface` (obtained via the device). You control the stream execution via the channel, and you notify the port about dynamic changes or update requests related to the NuDCL program.
 
 # Debugging and Troubleshooting
 
-Working with low-level, high-performance interfaces like NuDCL for FireWire isochronous streaming can present unique challenges. This chapter provides guidance on using the available debugging tools and discusses common problems developers might encounter.    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
+Working with low-level, high-performance interfaces like NuDCL for FireWire isochronous streaming can present unique challenges. This chapter provides guidance on using the available debugging tools and discusses common problems developers might encounter.
 
 ## Using `PrintProgram` and `PrintDCL`
 
-The `IOFireWireNuDCLPoolInterface` includes utility functions designed specifically to help visualize the structure and configuration of your NuDCL program: these codes is crucial for error handling.
-    *   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **`void PrintDCL(NuDCLRef dcl)`**
+The `IOFireWireNuDCLPoolInterface` includes utility functions designed specifically to help visualize the structure and configuration of your NuDCL program:
 
 *   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
     *   **Purpose:** Dumps a textual representation of the *entire* DCL program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
@@ -960,16 +979,18 @@ The `IOFireWireNuDCLPoolInterface` includes utility functions designed specifica
         *   Explicitly set branch targets.
         *   The types of commands allocated.
         *   Basic configuration details (like buffer addresses/sizes visible at that time).
+    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
 
 *   **`void PrintDCL(NuDCLRef dcl)`**
     *   **Purpose:** Dumps a textual representation of a *single* specified NuDCL command (`dcl`) to the system log.
     *   **When to Use:** Useful for inspecting the detailed configuration of a specific command, perhaps during dynamic modification or within a callback, to verify its current state (buffer pointers, flags, update list status, etc.). Note that dynamically updated fields like status/timestamps read from hardware require a `Notify` call *before* their in-memory representation (and thus the `PrintDCL` output) reflects the hardware state.
+    *   **Output:** Provides a detailed breakdown of the specified `NuDCLRef`'s properties.
 
 Using these functions systematically during development can save significant time by revealing structural errors or incorrect configurations in your DCL program logic before attempting to execute it.
 
 ## Understanding Status Codes
 
-When you enable status reporting using `SetDCLStatusPtr`, the `UInt32` value written to your status variable after an update notification provides direct feedback from the hardware/driver about the execution outcome of that specific DCL command. Interpreting
+When you enable status reporting using `SetDCLStatusPtr`, the `UInt32` value written to your status variable after an update notification provides direct feedback from the hardware/driver about the execution outcome of that specific DCL command. Interpreting these codes is crucial for error handling.
 
 Common status codes (based on OHCI specification, values may vary slightly):
 
@@ -982,42 +1003,51 @@ Common status codes (based on OHCI specification, values may vary slightly):
 *   **`evt_data_write` (Receive/Timestamp/Status, e.g., 0x08):** Hardware error *writing* received data, timestamp, or status *to* host memory. Could indicate invalid buffer/status/timestamp pointers or memory protection issues.
 *   **`evt_tcode_err` (Send, e.g., 0x0B):** Invalid transaction code detected in the generated packet header (less likely if using system header generation).
 *   **`evt_unknown` (e.g., 0x0E):** Unspecified hardware error occurred.
+*   **`ack_data_error` (Receive, e.g., 0x1D):** Data CRC error detected in the received packet, or a mismatch between the header's data length field and the actual received data.
 
 Check the specific `<IOKit/firewire/IOFireWireFamilyCommon.h>` or related headers for the precise symbolic constants and values applicable to your target OS version. Always check the status after relevant DCL updates to ensure data integrity and stream health.
 
 ## Common Pitfalls
 
-Working with NuDCL requires attention to detail, especially regarding resource management and dynamic updates. Here are some common pitfalls:
-
-*   **Resource Leaks:**
-    *   Not releasing I/O Kit interfaces (`IOFireWireNuDCLPoolInterface`, `IOFireWireLocalIsochPortInterface`, `IOFireWireIsochChannelInterface`) when done.
-    *   Forgetting to release `CFSetRef` or `CFArrayRef` objects created during DCL management.
-
-*   **Dangling Pointers:**
-    *   Using pointers to DCL commands or buffers that have been deallocated or released.
+*   **Reference Counting Errors:**
+    *   Releasing the `IOFireWireNuDCLPoolInterface` *before* releasing the associated `IOFireWireLocalIsochPortInterface` and `IOFireWireIsochChannelInterface`. This deallocates the DCL program memory while the port might still need it.
+    *   Not releasing I/O Kit interfaces (`Pool`, `Port`, `Channel`, `Device`) when done, leading to resource leaks.
     *   Incorrectly managing `CFSetRef` reference counts when using `saveBag` and `SetDCLUpdateList`.
 
 *   **Dynamic Modification Errors:**
-    *   Modifying DCL command properties (like buffer pointers or branch targets) while the DCL is actively running without using `Notify` to inform the port of these changes.
-    *   Failing to update or notify the correct DCLs in an update list.
+    *   Modifying DCL command properties (buffers, branches) using `Set*` functions on a *running* program **without** subsequently calling `IOFireWireLocalIsochPortInterface::Notify` with `kFWDCLModifyNotification`. The changes will exist in memory but won't be reflected in the hardware execution.
+    *   Calling `Notify` with the wrong notification type (e.g., using `Modify` when `Update` was needed, or vice-versa).
 
-*   **Callback Issues:**
-    *   Performing long or blocking operations within a DCL callback. Callbacks should be quick and not stall the driver's processing.
-    *   Incorrectly assuming the order of callback execution relative to DCL command execution.
+*   **Update List / Feedback Errors:**
+    *   Expecting timestamps or status codes to be valid immediately after DCL execution *without* enabling them (`SetDCLTimeStampPtr`, `SetDCLStatusPtr`) and *without* triggering an update via `Notify` with `kFWDCLUpdateNotification` on the relevant DCL(s).
+    *   Setting up update lists incorrectly (forgetting to add DCLs to the set, using the wrong trigger DCL).
 
 *   **Buffer Management:**
-    *   Providing invalid buffer addresses or sizes during DCL allocation.
-    *   Not accounting for additional space needed for headers when `headerBytes > 0` is specified in `AllocateReceivePacket`.
+    *   Providing invalid buffer pointers or lengths during DCL allocation or modification.
+    *   Buffer sizes not matching expected packet sizes, leading to truncation (`evt_long_packet`) or inefficient use.
+    *   Not allocating extra space for received headers when `headerBytes > 0` is specified in `AllocateReceivePacket`.
+    *   Memory lifecycle mismatch: Deallocating application buffers (e.g., via `vm_deallocate` or `free`) *before* the port has finished using them and been finalized (see Port Finalization). This often requires careful synchronization or using the finalize callback.
 
-By being aware of these common issues and carefully managing resources, buffers, and DCL configurations, you can effectively use NuDCL for robust FireWire isochronous data streaming.
+*   **Callback Issues:**
+    *   Performing blocking operations or excessive computation directly within a `NuDCLCallback`, which can stall the driver's isochronous handling thread and lead to data loss (overruns/underruns). Offload heavy work.
+    *   Incorrectly accessing shared data between the callback context and application threads without proper locking or synchronization.
+    *   Assuming a specific execution order or timing for callbacks relative to DCL execution or updates, especially under heavy load.
+
+*   **Isochronous Resource Allocation:**
+    *   Failures in `IOFireWireIsochChannelInterface::AllocateChannel()` due to insufficient bus bandwidth or the requested channel number already being in use. Requires appropriate error handling.
+
+*   **Pointer Types:**
+    *   Incorrectly casting between `NuDCLRef` subtypes and generic `DCLCommand*` or `void*` when interacting with older APIs or the `Notify` function.
 
 # Appendix A: Case Study - Continuous Isochronous Receive Program
+
+## A.1 Introduction
 
 This appendix presents a pseudocode representation of a practical NuDCL program designed for continuous isochronous reception. It is derived from the C++ `IsochDCLManager` example discussed earlier in the guide and illustrates how various NuDCL concepts (scatter/gather, linking, branching, conditional callbacks, timestamping) are combined to build a functional streaming program.
 
 This program assumes an external `BufferManager` provides pre-allocated, segmented buffers for each packet, including space for headers and a timestamp. The goal is to create a circular buffer of DCL commands that continuously receive packets into these buffers and trigger a callback periodically (e.g., after each group of packets).
 
-## A.1 Introduction
+## A.2 Pseudocode DCL Program Structure
 
 **Assumptions/Inputs:**
 
@@ -1029,587 +1059,112 @@ This program assumes an external `BufferManager` provides pre-allocated, segment
     *   `CIPHdrPtr(g, p)` (size `CIPHeaderSize`)
     *   `DataPtr(g, p)` (size `PacketDataSize`)
     *   `TimestampPtr(g, p)` (pointer to `UInt32`)
-
---- Program Creation Loop ---
-
 *   `ReceiveHeaderSize`: Set to 4 bytes (requesting first quadlet of header).
 *   `DefaultFlags`: `Dynamic | UpdateBeforeCallback` (assumed desirable flags).
 
- Configure Buffers (Scatter/Gather List)
-**Pseudocode:**        SET CurrentDCL.Buffers = [
-p, packet), length: IsochHeaderSize },
-```pseudocode(group, packet),   length: CIPHeaderSize },
-    *   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateLocalIsochPort`), typically requiring the starting `DCLCommand*` of the NuDCL program (obtained via `IOFireWireNuDCLPoolInterface::GetProgram()`) during creation.
-    *   **Interaction with NuDCL:**es common problems developers might encounter.
-    *   **Association:** This interface is directly associated with a specific NuDCL program during its creation. It holds the context for executing that program.
-    *   **Dynamic Modification/Updates:** The crucial `Notify()` method resides on this interface. You call `Notify()` on the *port* to signal that NuDCL commands (managed by the pool) have been modified in memory (`kFWDCLModifyNotification`) or that their status/timestamp needs to be refreshed from the hardware (`kFWDCLUpdateNotification`).
-    *   **Lifecycle:** Needs to be properly stopped (via the channel) and released (`Release()`). Provides the `SetFinalizeCallback()` method to ensure all operations are complete before final cleanup.
-
-## `IOFireWireIsochChannelInterface` {#93-iofirewireisochchannelinterface}
-
-*   **Role:** Represents and manages a specific isochronous **channel** (0-63) on a FireWire bus. It acts as the primary coordinator for an isochronous stream.program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-*   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateIsochChannel`). or starting the channel. It helps verify:
-*   **Interaction with NuDCL (Indirect):** While it doesn't directly interact with NuDCL commands, it's essential for managing the port that *does* execute the NuDCL program.        *   The sequential linking of commands.
-    *   **Port Management:** You add your `IOFireWireLocalIsochPortInterface` (and potentially representations of remote ports) to the channel using `SetTalker()` or `AddListener()`.
-    *   **Resource Management:** Responsible for interacting with the bus Isochronous Resource Manager (IRM) to allocate the required bandwidth and a specific channel number for the stream.        *   The types of commands allocated.
-    *   **Execution Control:** Provides the `AllocateChannel()`, `Start()`, `Stop()`, and `ReleaseChannel()` methods which synchronize the setup, execution, and teardown across all ports associated with that channel. Calling `Start()` on the channel effectively starts the execution of the NuDCL program(s) associated with its port(s).sses/sizes visible at that time).
-    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-In summary, you use the `IOFireWireDevice` to get the `IOFireWireNuDCLPoolInterface`. You use the pool to build the NuDCL program. You associate this program with an `IOFireWireLocalIsochPortInterface` (also obtained via the device). You add the port to an `IOFireWireIsochChannelInterface` (obtained via the device). You control the stream execution via the channel, and you notify the port about dynamic changes or update requests related to the NuDCL program.
-
-# Debugging and Troubleshooting
-
-Working with low-level, high-performance interfaces like NuDCL for FireWire isochronous streaming can present unique challenges. This chapter provides guidance on using the available debugging tools and discusses common problems developers might encounter.    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-
-## Using `PrintProgram` and `PrintDCL`
-
-The `IOFireWireNuDCLPoolInterface` includes utility functions designed specifically to help visualize the structure and configuration of your NuDCL program: these codes is crucial for error handling.
-    *   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **`void PrintDCL(NuDCLRef dcl)`**
-
-*   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **Purpose:** Dumps a textual representation of the *entire* DCL program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-    *   **When to Use:** Call this *after* you believe you have finished allocating and configuring all DCL commands in the pool, but *before* associating the program with a port or starting the channel. It helps verify:
-        *   The sequential linking of commands.
-        *   Explicitly set branch targets.
-        *   The types of commands allocated.
-        *   Basic configuration details (like buffer addresses/sizes visible at that time).
-
-*   **`void PrintDCL(NuDCLRef dcl)`**
-    *   **Purpose:** Dumps a textual representation of a *single* specified NuDCL command (`dcl`) to the system log.
-    *   **When to Use:** Useful for inspecting the detailed configuration of a specific command, perhaps during dynamic modification or within a callback, to verify its current state (buffer pointers, flags, update list status, etc.). Note that dynamically updated fields like status/timestamps read from hardware require a `Notify` call *before* their in-memory representation (and thus the `PrintDCL` output) reflects the hardware state.
-
-Using these functions systematically during development can save significant time by revealing structural errors or incorrect configurations in your DCL program logic before attempting to execute it.
-
-## Understanding Status Codes
-
-When you enable status reporting using `SetDCLStatusPtr`, the `UInt32` value written to your status variable after an update notification provides direct feedback from the hardware/driver about the execution outcome of that specific DCL command. Interpreting
-
-Common status codes (based on OHCI specification, values may vary slightly):
-
-*   **`ack_complete` (e.g., 0x11):** Success. The DCL command executed without detected hardware errors.
-*   **`ack_pending` (e.g., 0x02 in some contexts, though less common for pure isoch status):** The operation was initiated but completion is pending (more relevant to asynchronous operations, but might appear).
-*   **`evt_long_packet` (Receive, e.g., 0x02):** Received packet data length was greater than the buffer capacity defined for the DCL. Data was likely truncated.
-*   **`evt_overrun` (Receive, e.g., 0x05):** Hardware receive FIFO overflowed. Data was likely lost. Indicates the system couldn't service the receive buffer fast enough or bus traffic exceeded capacity.
-*   **`evt_descriptor_read` (e.g., 0x06):** Hardware error reading the (compiled) DCL descriptor from host memory. Could indicate memory corruption or issues with the memory pointed to by the DCL structures.
-*   **`evt_data_read` (Send, e.g., 0x07):** Hardware error reading packet payload data *from* host memory during a send operation. Could indicate invalid buffer pointers or memory issues.
-*   **`evt_data_write` (Receive/Timestamp/Status, e.g., 0x08):** Hardware error *writing* received data, timestamp, or status *to* host memory. Could indicate invalid buffer/status/timestamp pointers or memory protection issues.
-*   **`evt_tcode_err` (Send, e.g., 0x0B):** Invalid transaction code detected in the generated packet header (less likely if using system header generation).
-*   **`evt_unknown` (e.g., 0x0E):** Unspecified hardware error occurred.
-
-Check the specific `<IOKit/firewire/IOFireWireFamilyCommon.h>` or related headers for the precise symbolic constants and values applicable to your target OS version. Always check the status after relevant DCL updates to ensure data integrity and stream health.
-
-## Common Pitfalls
-
-Working with NuDCL requires attention to detail, especially regarding resource management and dynamic updates. Here are some common pitfalls:
-
-*   **Resource Leaks:**
-    *   Not releasing I/O Kit interfaces (`IOFireWireNuDCLPoolInterface`, `IOFireWireLocalIsochPortInterface`, `IOFireWireIsochChannelInterface`) when done.
-    *   Forgetting to release `CFSetRef` or `CFArrayRef` objects created during DCL management.
-
-*   **Dangling Pointers:**
-    *   Using pointers to DCL commands or buffers that have been deallocated or released.
-    *   Incorrectly managing `CFSetRef` reference counts when using `saveBag` and `SetDCLUpdateList`.
-
-*   **Dynamic Modification Errors:**
-    *   Modifying DCL command properties (like buffer pointers or branch targets) while the DCL is actively running without using `Notify` to inform the port of these changes.
-    *   Failing to update or notify the correct DCLs in an update list.
-
-*   **Callback Issues:**
-    *   Performing long or blocking operations within a DCL callback. Callbacks should be quick and not stall the driver's processing.
-    *   Incorrectly assuming the order of callback execution relative to DCL command execution.
-
-*   **Buffer Management:**
-    *   Providing invalid buffer addresses or sizes during DCL allocation.
-    *   Not accounting for additional space needed for headers when `headerBytes > 0` is specified in `AllocateReceivePacket`.
-
-By being aware of these common issues and carefully managing resources, buffers, and DCL configurations, you can effectively use NuDCL for robust FireWire isochronous data streaming.
-
-# Appendix A: Case Study - Continuous Isochronous Receive Program
-
-This appendix presents a pseudocode representation of a practical NuDCL program designed for continuous isochronous reception. It is derived from the C++ `IsochDCLManager` example discussed earlier in the guide and illustrates how various NuDCL concepts (scatter/gather, linking, branching, conditional callbacks, timestamping) are combined to build a functional streaming program.
-
-This program assumes an external `BufferManager` provides pre-allocated, segmented buffers for each packet, including space for headers and a timestamp. The goal is to create a circular buffer of DCL commands that continuously receive packets into these buffers and trigger a callback periodically (e.g., after each group of packets).
-
-## A.1 Introduction
-
-**Assumptions/Inputs:**
-
-*   `NumGroups`: Total number of buffer groups.
-*   `PacketsPerGroup`: Number of packets within each group.
-*   `CallbackInterval`: Number of groups between callbacks (must be >= 1).
-*   `BufferMgr`: Provides pointers for each packet `(g, p)`:
-    *   `IsochHdrPtr(g, p)` (size `IsochHeaderSize`)
-    *   `CIPHdrPtr(g, p)` (size `CIPHeaderSize`)
-    *   `DataPtr(g, p)` (size `PacketDataSize`)
-    *   `TimestampPtr(g, p)` (pointer to `UInt32`)
-
---- Program Creation Loop ---
-
-*   `ReceiveHeaderSize`: Set to 4 bytes (requesting first quadlet of header).
-*   `DefaultFlags`: `Dynamic | UpdateBeforeCallback` (assumed desirable flags).
-
- Configure Buffers (Scatter/Gather List)
-**Pseudocode:**        SET CurrentDCL.Buffers = [
-p, packet), length: IsochHeaderSize },
-```pseudocode(group, packet),   length: CIPHeaderSize },
-    *   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateLocalIsochPort`), typically requiring the starting `DCLCommand*` of the NuDCL program (obtained via `IOFireWireNuDCLPoolInterface::GetProgram()`) during creation.
-    *   **Interaction with NuDCL:**es common problems developers might encounter.
-    *   **Association:** This interface is directly associated with a specific NuDCL program during its creation. It holds the context for executing that program.
-    *   **Dynamic Modification/Updates:** The crucial `Notify()` method resides on this interface. You call `Notify()` on the *port* to signal that NuDCL commands (managed by the pool) have been modified in memory (`kFWDCLModifyNotification`) or that their status/timestamp needs to be refreshed from the hardware (`kFWDCLUpdateNotification`).
-    *   **Lifecycle:** Needs to be properly stopped (via the channel) and released (`Release()`). Provides the `SetFinalizeCallback()` method to ensure all operations are complete before final cleanup.
-
-## `IOFireWireIsochChannelInterface` {#93-iofirewireisochchannelinterface}
-
-*   **Role:** Represents and manages a specific isochronous **channel** (0-63) on a FireWire bus. It acts as the primary coordinator for an isochronous stream.program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-*   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateIsochChannel`). or starting the channel. It helps verify:
-*   **Interaction with NuDCL (Indirect):** While it doesn't directly interact with NuDCL commands, it's essential for managing the port that *does* execute the NuDCL program.        *   The sequential linking of commands.
-    *   **Port Management:** You add your `IOFireWireLocalIsochPortInterface` (and potentially representations of remote ports) to the channel using `SetTalker()` or `AddListener()`.
-    *   **Resource Management:** Responsible for interacting with the bus Isochronous Resource Manager (IRM) to allocate the required bandwidth and a specific channel number for the stream.        *   The types of commands allocated.
-    *   **Execution Control:** Provides the `AllocateChannel()`, `Start()`, `Stop()`, and `ReleaseChannel()` methods which synchronize the setup, execution, and teardown across all ports associated with that channel. Calling `Start()` on the channel effectively starts the execution of the NuDCL program(s) associated with its port(s).sses/sizes visible at that time).
-    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-In summary, you use the `IOFireWireDevice` to get the `IOFireWireNuDCLPoolInterface`. You use the pool to build the NuDCL program. You associate this program with an `IOFireWireLocalIsochPortInterface` (also obtained via the device). You add the port to an `IOFireWireIsochChannelInterface` (obtained via the device). You control the stream execution via the channel, and you notify the port about dynamic changes or update requests related to the NuDCL program.
-
-# Debugging and Troubleshooting
-
-Working with low-level, high-performance interfaces like NuDCL for FireWire isochronous streaming can present unique challenges. This chapter provides guidance on using the available debugging tools and discusses common problems developers might encounter.    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-
-## Using `PrintProgram` and `PrintDCL`
-
-The `IOFireWireNuDCLPoolInterface` includes utility functions designed specifically to help visualize the structure and configuration of your NuDCL program: these codes is crucial for error handling.
-    *   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **`void PrintDCL(NuDCLRef dcl)`**
-
-*   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **Purpose:** Dumps a textual representation of the *entire* DCL program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-    *   **When to Use:** Call this *after* you believe you have finished allocating and configuring all DCL commands in the pool, but *before* associating the program with a port or starting the channel. It helps verify:
-        *   The sequential linking of commands.
-        *   Explicitly set branch targets.
-        *   The types of commands allocated.
-        *   Basic configuration details (like buffer addresses/sizes visible at that time).
-
-*   **`void PrintDCL(NuDCLRef dcl)`**
-    *   **Purpose:** Dumps a textual representation of a *single* specified NuDCL command (`dcl`) to the system log.
-    *   **When to Use:** Useful for inspecting the detailed configuration of a specific command, perhaps during dynamic modification or within a callback, to verify its current state (buffer pointers, flags, update list status, etc.). Note that dynamically updated fields like status/timestamps read from hardware require a `Notify` call *before* their in-memory representation (and thus the `PrintDCL` output) reflects the hardware state.
-
-Using these functions systematically during development can save significant time by revealing structural errors or incorrect configurations in your DCL program logic before attempting to execute it.
-
-## Understanding Status Codes
-
-When you enable status reporting using `SetDCLStatusPtr`, the `UInt32` value written to your status variable after an update notification provides direct feedback from the hardware/driver about the execution outcome of that specific DCL command. Interpreting
-
-Common status codes (based on OHCI specification, values may vary slightly):
-
-*   **`ack_complete` (e.g., 0x11):** Success. The DCL command executed without detected hardware errors.
-*   **`ack_pending` (e.g., 0x02 in some contexts, though less common for pure isoch status):** The operation was initiated but completion is pending (more relevant to asynchronous operations, but might appear).
-*   **`evt_long_packet` (Receive, e.g., 0x02):** Received packet data length was greater than the buffer capacity defined for the DCL. Data was likely truncated.
-*   **`evt_overrun` (Receive, e.g., 0x05):** Hardware receive FIFO overflowed. Data was likely lost. Indicates the system couldn't service the receive buffer fast enough or bus traffic exceeded capacity.
-*   **`evt_descriptor_read` (e.g., 0x06):** Hardware error reading the (compiled) DCL descriptor from host memory. Could indicate memory corruption or issues with the memory pointed to by the DCL structures.
-*   **`evt_data_read` (Send, e.g., 0x07):** Hardware error reading packet payload data *from* host memory during a send operation. Could indicate invalid buffer pointers or memory issues.
-*   **`evt_data_write` (Receive/Timestamp/Status, e.g., 0x08):** Hardware error *writing* received data, timestamp, or status *to* host memory. Could indicate invalid buffer/status/timestamp pointers or memory protection issues.
-*   **`evt_tcode_err` (Send, e.g., 0x0B):** Invalid transaction code detected in the generated packet header (less likely if using system header generation).
-*   **`evt_unknown` (e.g., 0x0E):** Unspecified hardware error occurred.
-
-Check the specific `<IOKit/firewire/IOFireWireFamilyCommon.h>` or related headers for the precise symbolic constants and values applicable to your target OS version. Always check the status after relevant DCL updates to ensure data integrity and stream health.
-
-## Common Pitfalls
-
-Working with NuDCL requires attention to detail, especially regarding resource management and dynamic updates. Here are some common pitfalls:
-
-*   **Resource Leaks:**
-    *   Not releasing I/O Kit interfaces (`IOFireWireNuDCLPoolInterface`, `IOFireWireLocalIsochPortInterface`, `IOFireWireIsochChannelInterface`) when done.
-    *   Forgetting to release `CFSetRef` or `CFArrayRef` objects created during DCL management.
-
-*   **Dangling Pointers:**
-    *   Using pointers to DCL commands or buffers that have been deallocated or released.
-    *   Incorrectly managing `CFSetRef` reference counts when using `saveBag` and `SetDCLUpdateList`.
-
-*   **Dynamic Modification Errors:**
-    *   Modifying DCL command properties (like buffer pointers or branch targets) while the DCL is actively running without using `Notify` to inform the port of these changes.
-    *   Failing to update or notify the correct DCLs in an update list.
-
-*   **Callback Issues:**
-    *   Performing long or blocking operations within a DCL callback. Callbacks should be quick and not stall the driver's processing.
-    *   Incorrectly assuming the order of callback execution relative to DCL command execution.
-
-*   **Buffer Management:**
-    *   Providing invalid buffer addresses or sizes during DCL allocation.
-    *   Not accounting for additional space needed for headers when `headerBytes > 0` is specified in `AllocateReceivePacket`.
-
-By being aware of these common issues and carefully managing resources, buffers, and DCL configurations, you can effectively use NuDCL for robust FireWire isochronous data streaming.
-
-# Appendix A: Case Study - Continuous Isochronous Receive Program
-
-This appendix presents a pseudocode representation of a practical NuDCL program designed for continuous isochronous reception. It is derived from the C++ `IsochDCLManager` example discussed earlier in the guide and illustrates how various NuDCL concepts (scatter/gather, linking, branching, conditional callbacks, timestamping) are combined to build a functional streaming program.
-
-This program assumes an external `BufferManager` provides pre-allocated, segmented buffers for each packet, including space for headers and a timestamp. The goal is to create a circular buffer of DCL commands that continuously receive packets into these buffers and trigger a callback periodically (e.g., after each group of packets).
-
-## A.1 Introduction
-
-**Assumptions/Inputs:**
-
-*   `NumGroups`: Total number of buffer groups.
-*   `PacketsPerGroup`: Number of packets within each group.
-*   `CallbackInterval`: Number of groups between callbacks (must be >= 1).
-*   `BufferMgr`: Provides pointers for each packet `(g, p)`:
-    *   `IsochHdrPtr(g, p)` (size `IsochHeaderSize`)
-    *   `CIPHdrPtr(g, p)` (size `CIPHeaderSize`)
-    *   `DataPtr(g, p)` (size `PacketDataSize`)
-    *   `TimestampPtr(g, p)` (pointer to `UInt32`)
-
---- Program Creation Loop ---
-
-*   `ReceiveHeaderSize`: Set to 4 bytes (requesting first quadlet of header).
-*   `DefaultFlags`: `Dynamic | UpdateBeforeCallback` (assumed desirable flags).
-
- Configure Buffers (Scatter/Gather List)
-**Pseudocode:**        SET CurrentDCL.Buffers = [
-p, packet), length: IsochHeaderSize },
-```pseudocode(group, packet),   length: CIPHeaderSize },
-    *   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateLocalIsochPort`), typically requiring the starting `DCLCommand*` of the NuDCL program (obtained via `IOFireWireNuDCLPoolInterface::GetProgram()`) during creation.
-    *   **Interaction with NuDCL:**es common problems developers might encounter.
-    *   **Association:** This interface is directly associated with a specific NuDCL program during its creation. It holds the context for executing that program.
-    *   **Dynamic Modification/Updates:** The crucial `Notify()` method resides on this interface. You call `Notify()` on the *port* to signal that NuDCL commands (managed by the pool) have been modified in memory (`kFWDCLModifyNotification`) or that their status/timestamp needs to be refreshed from the hardware (`kFWDCLUpdateNotification`).
-    *   **Lifecycle:** Needs to be properly stopped (via the channel) and released (`Release()`). Provides the `SetFinalizeCallback()` method to ensure all operations are complete before final cleanup.
-
-## `IOFireWireIsochChannelInterface` {#93-iofirewireisochchannelinterface}
-
-*   **Role:** Represents and manages a specific isochronous **channel** (0-63) on a FireWire bus. It acts as the primary coordinator for an isochronous stream.program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-*   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateIsochChannel`). or starting the channel. It helps verify:
-*   **Interaction with NuDCL (Indirect):** While it doesn't directly interact with NuDCL commands, it's essential for managing the port that *does* execute the NuDCL program.        *   The sequential linking of commands.
-    *   **Port Management:** You add your `IOFireWireLocalIsochPortInterface` (and potentially representations of remote ports) to the channel using `SetTalker()` or `AddListener()`.
-    *   **Resource Management:** Responsible for interacting with the bus Isochronous Resource Manager (IRM) to allocate the required bandwidth and a specific channel number for the stream.        *   The types of commands allocated.
-    *   **Execution Control:** Provides the `AllocateChannel()`, `Start()`, `Stop()`, and `ReleaseChannel()` methods which synchronize the setup, execution, and teardown across all ports associated with that channel. Calling `Start()` on the channel effectively starts the execution of the NuDCL program(s) associated with its port(s).sses/sizes visible at that time).
-    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-In summary, you use the `IOFireWireDevice` to get the `IOFireWireNuDCLPoolInterface`. You use the pool to build the NuDCL program. You associate this program with an `IOFireWireLocalIsochPortInterface` (also obtained via the device). You add the port to an `IOFireWireIsochChannelInterface` (obtained via the device). You control the stream execution via the channel, and you notify the port about dynamic changes or update requests related to the NuDCL program.
-
-# Debugging and Troubleshooting
-
-Working with low-level, high-performance interfaces like NuDCL for FireWire isochronous streaming can present unique challenges. This chapter provides guidance on using the available debugging tools and discusses common problems developers might encounter.    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-
-## Using `PrintProgram` and `PrintDCL`
-
-The `IOFireWireNuDCLPoolInterface` includes utility functions designed specifically to help visualize the structure and configuration of your NuDCL program: these codes is crucial for error handling.
-    *   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **`void PrintDCL(NuDCLRef dcl)`**
-
-*   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **Purpose:** Dumps a textual representation of the *entire* DCL program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-    *   **When to Use:** Call this *after* you believe you have finished allocating and configuring all DCL commands in the pool, but *before* associating the program with a port or starting the channel. It helps verify:
-        *   The sequential linking of commands.
-        *   Explicitly set branch targets.
-        *   The types of commands allocated.
-        *   Basic configuration details (like buffer addresses/sizes visible at that time).
-
-*   **`void PrintDCL(NuDCLRef dcl)`**
-    *   **Purpose:** Dumps a textual representation of a *single* specified NuDCL command (`dcl`) to the system log.
-    *   **When to Use:** Useful for inspecting the detailed configuration of a specific command, perhaps during dynamic modification or within a callback, to verify its current state (buffer pointers, flags, update list status, etc.). Note that dynamically updated fields like status/timestamps read from hardware require a `Notify` call *before* their in-memory representation (and thus the `PrintDCL` output) reflects the hardware state.
-
-Using these functions systematically during development can save significant time by revealing structural errors or incorrect configurations in your DCL program logic before attempting to execute it.
-
-## Understanding Status Codes
-
-When you enable status reporting using `SetDCLStatusPtr`, the `UInt32` value written to your status variable after an update notification provides direct feedback from the hardware/driver about the execution outcome of that specific DCL command. Interpreting
-
-Common status codes (based on OHCI specification, values may vary slightly):
-
-*   **`ack_complete` (e.g., 0x11):** Success. The DCL command executed without detected hardware errors.
-*   **`ack_pending` (e.g., 0x02 in some contexts, though less common for pure isoch status):** The operation was initiated but completion is pending (more relevant to asynchronous operations, but might appear).
-*   **`evt_long_packet` (Receive, e.g., 0x02):** Received packet data length was greater than the buffer capacity defined for the DCL. Data was likely truncated.
-*   **`evt_overrun` (Receive, e.g., 0x05):** Hardware receive FIFO overflowed. Data was likely lost. Indicates the system couldn't service the receive buffer fast enough or bus traffic exceeded capacity.
-*   **`evt_descriptor_read` (e.g., 0x06):** Hardware error reading the (compiled) DCL descriptor from host memory. Could indicate memory corruption or issues with the memory pointed to by the DCL structures.
-*   **`evt_data_read` (Send, e.g., 0x07):** Hardware error reading packet payload data *from* host memory during a send operation. Could indicate invalid buffer pointers or memory issues.
-*   **`evt_data_write` (Receive/Timestamp/Status, e.g., 0x08):** Hardware error *writing* received data, timestamp, or status *to* host memory. Could indicate invalid buffer/status/timestamp pointers or memory protection issues.
-*   **`evt_tcode_err` (Send, e.g., 0x0B):** Invalid transaction code detected in the generated packet header (less likely if using system header generation).
-*   **`evt_unknown` (e.g., 0x0E):** Unspecified hardware error occurred.
-
-Check the specific `<IOKit/firewire/IOFireWireFamilyCommon.h>` or related headers for the precise symbolic constants and values applicable to your target OS version. Always check the status after relevant DCL updates to ensure data integrity and stream health.
-
-## Common Pitfalls
-
-Working with NuDCL requires attention to detail, especially regarding resource management and dynamic updates. Here are some common pitfalls:
-
-*   **Resource Leaks:**
-    *   Not releasing I/O Kit interfaces (`IOFireWireNuDCLPoolInterface`, `IOFireWireLocalIsochPortInterface`, `IOFireWireIsochChannelInterface`) when done.
-    *   Forgetting to release `CFSetRef` or `CFArrayRef` objects created during DCL management.
-
-*   **Dangling Pointers:**
-    *   Using pointers to DCL commands or buffers that have been deallocated or released.
-    *   Incorrectly managing `CFSetRef` reference counts when using `saveBag` and `SetDCLUpdateList`.
-
-*   **Dynamic Modification Errors:**
-    *   Modifying DCL command properties (like buffer pointers or branch targets) while the DCL is actively running without using `Notify` to inform the port of these changes.
-    *   Failing to update or notify the correct DCLs in an update list.
-
-*   **Callback Issues:**
-    *   Performing long or blocking operations within a DCL callback. Callbacks should be quick and not stall the driver's processing.
-    *   Incorrectly assuming the order of callback execution relative to DCL command execution.
-
-*   **Buffer Management:**
-    *   Providing invalid buffer addresses or sizes during DCL allocation.
-    *   Not accounting for additional space needed for headers when `headerBytes > 0` is specified in `AllocateReceivePacket`.
-
-By being aware of these common issues and carefully managing resources, buffers, and DCL configurations, you can effectively use NuDCL for robust FireWire isochronous data streaming.
-
-# Appendix A: Case Study - Continuous Isochronous Receive Program
-
-This appendix presents a pseudocode representation of a practical NuDCL program designed for continuous isochronous reception. It is derived from the C++ `IsochDCLManager` example discussed earlier in the guide and illustrates how various NuDCL concepts (scatter/gather, linking, branching, conditional callbacks, timestamping) are combined to build a functional streaming program.
-
-This program assumes an external `BufferManager` provides pre-allocated, segmented buffers for each packet, including space for headers and a timestamp. The goal is to create a circular buffer of DCL commands that continuously receive packets into these buffers and trigger a callback periodically (e.g., after each group of packets).
-
-## A.1 Introduction
-
-**Assumptions/Inputs:**
-
-*   `NumGroups`: Total number of buffer groups.
-*   `PacketsPerGroup`: Number of packets within each group.
-*   `CallbackInterval`: Number of groups between callbacks (must be >= 1).
-*   `BufferMgr`: Provides pointers for each packet `(g, p)`:
-    *   `IsochHdrPtr(g, p)` (size `IsochHeaderSize`)
-    *   `CIPHdrPtr(g, p)` (size `CIPHeaderSize`)
-    *   `DataPtr(g, p)` (size `PacketDataSize`)
-    *   `TimestampPtr(g, p)` (pointer to `UInt32`)
-
---- Program Creation Loop ---
-
-*   `ReceiveHeaderSize`: Set to 4 bytes (requesting first quadlet of header).
-*   `DefaultFlags`: `Dynamic | UpdateBeforeCallback` (assumed desirable flags).
-
- Configure Buffers (Scatter/Gather List)
-**Pseudocode:**        SET CurrentDCL.Buffers = [
-p, packet), length: IsochHeaderSize },
-```pseudocode(group, packet),   length: CIPHeaderSize },
-    *   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateLocalIsochPort`), typically requiring the starting `DCLCommand*` of the NuDCL program (obtained via `IOFireWireNuDCLPoolInterface::GetProgram()`) during creation.
-    *   **Interaction with NuDCL:**es common problems developers might encounter.
-    *   **Association:** This interface is directly associated with a specific NuDCL program during its creation. It holds the context for executing that program.
-    *   **Dynamic Modification/Updates:** The crucial `Notify()` method resides on this interface. You call `Notify()` on the *port* to signal that NuDCL commands (managed by the pool) have been modified in memory (`kFWDCLModifyNotification`) or that their status/timestamp needs to be refreshed from the hardware (`kFWDCLUpdateNotification`).
-    *   **Lifecycle:** Needs to be properly stopped (via the channel) and released (`Release()`). Provides the `SetFinalizeCallback()` method to ensure all operations are complete before final cleanup.
-
-## `IOFireWireIsochChannelInterface` {#93-iofirewireisochchannelinterface}
-
-*   **Role:** Represents and manages a specific isochronous **channel** (0-63) on a FireWire bus. It acts as the primary coordinator for an isochronous stream.program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-*   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateIsochChannel`). or starting the channel. It helps verify:
-*   **Interaction with NuDCL (Indirect):** While it doesn't directly interact with NuDCL commands, it's essential for managing the port that *does* execute the NuDCL program.        *   The sequential linking of commands.
-    *   **Port Management:** You add your `IOFireWireLocalIsochPortInterface` (and potentially representations of remote ports) to the channel using `SetTalker()` or `AddListener()`.
-    *   **Resource Management:** Responsible for interacting with the bus Isochronous Resource Manager (IRM) to allocate the required bandwidth and a specific channel number for the stream.        *   The types of commands allocated.
-    *   **Execution Control:** Provides the `AllocateChannel()`, `Start()`, `Stop()`, and `ReleaseChannel()` methods which synchronize the setup, execution, and teardown across all ports associated with that channel. Calling `Start()` on the channel effectively starts the execution of the NuDCL program(s) associated with its port(s).sses/sizes visible at that time).
-    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-In summary, you use the `IOFireWireDevice` to get the `IOFireWireNuDCLPoolInterface`. You use the pool to build the NuDCL program. You associate this program with an `IOFireWireLocalIsochPortInterface` (also obtained via the device). You add the port to an `IOFireWireIsochChannelInterface` (obtained via the device). You control the stream execution via the channel, and you notify the port about dynamic changes or update requests related to the NuDCL program.
-
-# Debugging and Troubleshooting
-
-Working with low-level, high-performance interfaces like NuDCL for FireWire isochronous streaming can present unique challenges. This chapter provides guidance on using the available debugging tools and discusses common problems developers might encounter.    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-
-## Using `PrintProgram` and `PrintDCL`
-
-The `IOFireWireNuDCLPoolInterface` includes utility functions designed specifically to help visualize the structure and configuration of your NuDCL program: these codes is crucial for error handling.
-    *   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **`void PrintDCL(NuDCLRef dcl)`**
-
-*   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **Purpose:** Dumps a textual representation of the *entire* DCL program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-    *   **When to Use:** Call this *after* you believe you have finished allocating and configuring all DCL commands in the pool, but *before* associating the program with a port or starting the channel. It helps verify:
-        *   The sequential linking of commands.
-        *   Explicitly set branch targets.
-        *   The types of commands allocated.
-        *   Basic configuration details (like buffer addresses/sizes visible at that time).
-
-*   **`void PrintDCL(NuDCLRef dcl)`**
-    *   **Purpose:** Dumps a textual representation of a *single* specified NuDCL command (`dcl`) to the system log.
-    *   **When to Use:** Useful for inspecting the detailed configuration of a specific command, perhaps during dynamic modification or within a callback, to verify its current state (buffer pointers, flags, update list status, etc.). Note that dynamically updated fields like status/timestamps read from hardware require a `Notify` call *before* their in-memory representation (and thus the `PrintDCL` output) reflects the hardware state.
-
-Using these functions systematically during development can save significant time by revealing structural errors or incorrect configurations in your DCL program logic before attempting to execute it.
-
-## Understanding Status Codes
-
-When you enable status reporting using `SetDCLStatusPtr`, the `UInt32` value written to your status variable after an update notification provides direct feedback from the hardware/driver about the execution outcome of that specific DCL command. Interpreting
-
-Common status codes (based on OHCI specification, values may vary slightly):
-
-*   **`ack_complete` (e.g., 0x11):** Success. The DCL command executed without detected hardware errors.
-*   **`ack_pending` (e.g., 0x02 in some contexts, though less common for pure isoch status):** The operation was initiated but completion is pending (more relevant to asynchronous operations, but might appear).
-*   **`evt_long_packet` (Receive, e.g., 0x02):** Received packet data length was greater than the buffer capacity defined for the DCL. Data was likely truncated.
-*   **`evt_overrun` (Receive, e.g., 0x05):** Hardware receive FIFO overflowed. Data was likely lost. Indicates the system couldn't service the receive buffer fast enough or bus traffic exceeded capacity.
-*   **`evt_descriptor_read` (e.g., 0x06):** Hardware error reading the (compiled) DCL descriptor from host memory. Could indicate memory corruption or issues with the memory pointed to by the DCL structures.
-*   **`evt_data_read` (Send, e.g., 0x07):** Hardware error reading packet payload data *from* host memory during a send operation. Could indicate invalid buffer pointers or memory issues.
-*   **`evt_data_write` (Receive/Timestamp/Status, e.g., 0x08):** Hardware error *writing* received data, timestamp, or status *to* host memory. Could indicate invalid buffer/status/timestamp pointers or memory protection issues.
-*   **`evt_tcode_err` (Send, e.g., 0x0B):** Invalid transaction code detected in the generated packet header (less likely if using system header generation).
-*   **`evt_unknown` (e.g., 0x0E):** Unspecified hardware error occurred.
-
-Check the specific `<IOKit/firewire/IOFireWireFamilyCommon.h>` or related headers for the precise symbolic constants and values applicable to your target OS version. Always check the status after relevant DCL updates to ensure data integrity and stream health.
-
-## Common Pitfalls
-
-Working with NuDCL requires attention to detail, especially regarding resource management and dynamic updates. Here are some common pitfalls:
-
-*   **Resource Leaks:**
-    *   Not releasing I/O Kit interfaces (`IOFireWireNuDCLPoolInterface`, `IOFireWireLocalIsochPortInterface`, `IOFireWireIsochChannelInterface`) when done.
-    *   Forgetting to release `CFSetRef` or `CFArrayRef` objects created during DCL management.
-
-*   **Dangling Pointers:**
-    *   Using pointers to DCL commands or buffers that have been deallocated or released.
-    *   Incorrectly managing `CFSetRef` reference counts when using `saveBag` and `SetDCLUpdateList`.
-
-*   **Dynamic Modification Errors:**
-    *   Modifying DCL command properties (like buffer pointers or branch targets) while the DCL is actively running without using `Notify` to inform the port of these changes.
-    *   Failing to update or notify the correct DCLs in an update list.
-
-*   **Callback Issues:**
-    *   Performing long or blocking operations within a DCL callback. Callbacks should be quick and not stall the driver's processing.
-    *   Incorrectly assuming the order of callback execution relative to DCL command execution.
-
-*   **Buffer Management:**
-    *   Providing invalid buffer addresses or sizes during DCL allocation.
-    *   Not accounting for additional space needed for headers when `headerBytes > 0` is specified in `AllocateReceivePacket`.
-
-By being aware of these common issues and carefully managing resources, buffers, and DCL configurations, you can effectively use NuDCL for robust FireWire isochronous data streaming.
-
-# Appendix A: Case Study - Continuous Isochronous Receive Program
-
-This appendix presents a pseudocode representation of a practical NuDCL program designed for continuous isochronous reception. It is derived from the C++ `IsochDCLManager` example discussed earlier in the guide and illustrates how various NuDCL concepts (scatter/gather, linking, branching, conditional callbacks, timestamping) are combined to build a functional streaming program.
-
-This program assumes an external `BufferManager` provides pre-allocated, segmented buffers for each packet, including space for headers and a timestamp. The goal is to create a circular buffer of DCL commands that continuously receive packets into these buffers and trigger a callback periodically (e.g., after each group of packets).
-
-## A.1 Introduction
-
-**Assumptions/Inputs:**
-
-*   `NumGroups`: Total number of buffer groups.
-*   `PacketsPerGroup`: Number of packets within each group.
-*   `CallbackInterval`: Number of groups between callbacks (must be >= 1).
-*   `BufferMgr`: Provides pointers for each packet `(g, p)`:
-    *   `IsochHdrPtr(g, p)` (size `IsochHeaderSize`)
-    *   `CIPHdrPtr(g, p)` (size `CIPHeaderSize`)
-    *   `DataPtr(g, p)` (size `PacketDataSize`)
-    *   `TimestampPtr(g, p)` (pointer to `UInt32`)
-
---- Program Creation Loop ---
-
-*   `ReceiveHeaderSize`: Set to 4 bytes (requesting first quadlet of header).
-*   `DefaultFlags`: `Dynamic | UpdateBeforeCallback` (assumed desirable flags).
-
- Configure Buffers (Scatter/Gather List)
-**Pseudocode:**        SET CurrentDCL.Buffers = [
-p, packet), length: IsochHeaderSize },
-```pseudocode(group, packet),   length: CIPHeaderSize },
-    *   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateLocalIsochPort`), typically requiring the starting `DCLCommand*` of the NuDCL program (obtained via `IOFireWireNuDCLPoolInterface::GetProgram()`) during creation.
-    *   **Interaction with NuDCL:**es common problems developers might encounter.
-    *   **Association:** This interface is directly associated with a specific NuDCL program during its creation. It holds the context for executing that program.
-    *   **Dynamic Modification/Updates:** The crucial `Notify()` method resides on this interface. You call `Notify()` on the *port* to signal that NuDCL commands (managed by the pool) have been modified in memory (`kFWDCLModifyNotification`) or that their status/timestamp needs to be refreshed from the hardware (`kFWDCLUpdateNotification`).
-    *   **Lifecycle:** Needs to be properly stopped (via the channel) and released (`Release()`). Provides the `SetFinalizeCallback()` method to ensure all operations are complete before final cleanup.
-
-## `IOFireWireIsochChannelInterface` {#93-iofirewireisochchannelinterface}
-
-*   **Role:** Represents and manages a specific isochronous **channel** (0-63) on a FireWire bus. It acts as the primary coordinator for an isochronous stream.program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-*   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateIsochChannel`). or starting the channel. It helps verify:
-*   **Interaction with NuDCL (Indirect):** While it doesn't directly interact with NuDCL commands, it's essential for managing the port that *does* execute the NuDCL program.        *   The sequential linking of commands.
-    *   **Port Management:** You add your `IOFireWireLocalIsochPortInterface` (and potentially representations of remote ports) to the channel using `SetTalker()` or `AddListener()`.
-    *   **Resource Management:** Responsible for interacting with the bus Isochronous Resource Manager (IRM) to allocate the required bandwidth and a specific channel number for the stream.        *   The types of commands allocated.
-    *   **Execution Control:** Provides the `AllocateChannel()`, `Start()`, `Stop()`, and `ReleaseChannel()` methods which synchronize the setup, execution, and teardown across all ports associated with that channel. Calling `Start()` on the channel effectively starts the execution of the NuDCL program(s) associated with its port(s).sses/sizes visible at that time).
-    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-In summary, you use the `IOFireWireDevice` to get the `IOFireWireNuDCLPoolInterface`. You use the pool to build the NuDCL program. You associate this program with an `IOFireWireLocalIsochPortInterface` (also obtained via the device). You add the port to an `IOFireWireIsochChannelInterface` (obtained via the device). You control the stream execution via the channel, and you notify the port about dynamic changes or update requests related to the NuDCL program.
-
-# Debugging and Troubleshooting
-
-Working with low-level, high-performance interfaces like NuDCL for FireWire isochronous streaming can present unique challenges. This chapter provides guidance on using the available debugging tools and discusses common problems developers might encounter.    *   **Output:** The exact format depends on the OS version, but it typically lists each DCL in sequence, showing its type, memory address, and key parameters like buffer pointers, sizes, and branch targets.
-
-## Using `PrintProgram` and `PrintDCL`
-
-The `IOFireWireNuDCLPoolInterface` includes utility functions designed specifically to help visualize the structure and configuration of your NuDCL program: these codes is crucial for error handling.
-    *   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **`void PrintDCL(NuDCLRef dcl)`**
-
-*   **`void PrintProgram(IOFireWireLibNuDCLPoolRef self)`**
-    *   **Purpose:** Dumps a textual representation of the *entire* DCL program currently constructed within the specified pool to the system log (viewable via Console.app or `syslog`).
-    *   **When to Use:** Call this *after* you believe you have finished allocating and configuring all DCL commands in the pool, but *before* associating the program with a port or starting the channel. It helps verify:
-        *   The sequential linking of commands.
-        *   Explicitly set branch targets.
-        *   The types of commands allocated.
-        *   Basic configuration details (like buffer addresses/sizes visible at that time).
-
-*   **`void PrintDCL(NuDCLRef dcl)`**
-    *   **Purpose:** Dumps a textual representation of a *single* specified NuDCL command (`dcl`) to the system log.
-    *   **When to Use:** Useful for inspecting the detailed configuration of a specific command, perhaps during dynamic modification or within a callback, to verify its current state (buffer pointers, flags, update list status, etc.). Note that dynamically updated fields like status/timestamps read from hardware require a `Notify` call *before* their in-memory representation (and thus the `PrintDCL` output) reflects the hardware state.
-
-Using these functions systematically during development can save significant time by revealing structural errors or incorrect configurations in your DCL program logic before attempting to execute it.
-
-## Understanding Status Codes
-
-When you enable status reporting using `SetDCLStatusPtr`, the `UInt32` value written to your status variable after an update notification provides direct feedback from the hardware/driver about the execution outcome of that specific DCL command. Interpreting
-
-Common status codes (based on OHCI specification, values may vary slightly):
-
-*   **`ack_complete` (e.g., 0x11):** Success. The DCL command executed without detected hardware errors.
-*   **`ack_pending` (e.g., 0x02 in some contexts, though less common for pure isoch status):** The operation was initiated but completion is pending (more relevant to asynchronous operations, but might appear).
-*   **`evt_long_packet` (Receive, e.g., 0x02):** Received packet data length was greater than the buffer capacity defined for the DCL. Data was likely truncated.
-*   **`evt_overrun` (Receive, e.g., 0x05):** Hardware receive FIFO overflowed. Data was likely lost. Indicates the system couldn't service the receive buffer fast enough or bus traffic exceeded capacity.
-*   **`evt_descriptor_read` (e.g., 0x06):** Hardware error reading the (compiled) DCL descriptor from host memory. Could indicate memory corruption or issues with the memory pointed to by the DCL structures.
-*   **`evt_data_read` (Send, e.g., 0x07):** Hardware error reading packet payload data *from* host memory during a send operation. Could indicate invalid buffer pointers or memory issues.
-*   **`evt_data_write` (Receive/Timestamp/Status, e.g., 0x08):** Hardware error *writing* received data, timestamp, or status *to* host memory. Could indicate invalid buffer/status/timestamp pointers or memory protection issues.
-*   **`evt_tcode_err` (Send, e.g., 0x0B):** Invalid transaction code detected in the generated packet header (less likely if using system header generation).
-*   **`evt_unknown` (e.g., 0x0E):** Unspecified hardware error occurred.
-
-Check the specific `<IOKit/firewire/IOFireWireFamilyCommon.h>` or related headers for the precise symbolic constants and values applicable to your target OS version. Always check the status after relevant DCL updates to ensure data integrity and stream health.
-
-## Common Pitfalls
-
-Working with NuDCL requires attention to detail, especially regarding resource management and dynamic updates. Here are some common pitfalls:
-
-*   **Resource Leaks:**
-    *   Not releasing I/O Kit interfaces (`IOFireWireNuDCLPoolInterface`, `IOFireWireLocalIsochPortInterface`, `IOFireWireIsochChannelInterface`) when done.
-    *   Forgetting to release `CFSetRef` or `CFArrayRef` objects created during DCL management.
-
-*   **Dangling Pointers:**
-    *   Using pointers to DCL commands or buffers that have been deallocated or released.
-    *   Incorrectly managing `CFSetRef` reference counts when using `saveBag` and `SetDCLUpdateList`.
-
-*   **Dynamic Modification Errors:**
-    *   Modifying DCL command properties (like buffer pointers or branch targets) while the DCL is actively running without using `Notify` to inform the port of these changes.
-    *   Failing to update or notify the correct DCLs in an update list.
-
-*   **Callback Issues:**
-    *   Performing long or blocking operations within a DCL callback. Callbacks should be quick and not stall the driver's processing.
-    *   Incorrectly assuming the order of callback execution relative to DCL command execution.
-
-*   **Buffer Management:**
-    *   Providing invalid buffer addresses or sizes during DCL allocation.
-    *   Not accounting for additional space needed for headers when `headerBytes > 0` is specified in `AllocateReceivePacket`.
-
-By being aware of these common issues and carefully managing resources, buffers, and DCL configurations, you can effectively use NuDCL for robust FireWire isochronous data streaming.
-
-# Appendix A: Case Study - Continuous Isochronous Receive Program
-
-This appendix presents a pseudocode representation of a practical NuDCL program designed for continuous isochronous reception. It is derived from the C++ `IsochDCLManager` example discussed earlier in the guide and illustrates how various NuDCL concepts (scatter/gather, linking, branching, conditional callbacks, timestamping) are combined to build a functional streaming program.
-
-This program assumes an external `BufferManager` provides pre-allocated, segmented buffers for each packet, including space for headers and a timestamp. The goal is to create a circular buffer of DCL commands that continuously receive packets into these buffers and trigger a callback periodically (e.g., after each group of packets).
-
-## A.1 Introduction
-
-**Assumptions/Inputs:**
-
-*   `NumGroups`: Total number of buffer groups.
-*   `PacketsPerGroup`: Number of packets within each group.
-*   `CallbackInterval`: Number of groups between callbacks (must be >= 1).
-*   `BufferMgr`: Provides pointers for each packet `(g, p)`:
-    *   `IsochHdrPtr(g, p)` (size `IsochHeaderSize`)
-    *   `CIPHdrPtr(g, p)` (size `CIPHeaderSize`)
-    *   `DataPtr(g, p)` (size `PacketDataSize`)
-    *   `TimestampPtr(g, p)` (pointer to `UInt32`)
-
---- Program Creation Loop ---
-
-*   `ReceiveHeaderSize`: Set to 4 bytes (requesting first quadlet of header).
-*   `DefaultFlags`: `Dynamic | UpdateBeforeCallback` (assumed desirable flags).
-
- Configure Buffers (Scatter/Gather List)
-**Pseudocode:**        SET CurrentDCL.Buffers = [
-p, packet), length: IsochHeaderSize },
-```pseudocode(group, packet),   length: CIPHeaderSize },
-    *   **Obtaining:** Created via methods on the `IOFireWireLibDeviceRef` (e.g., `CreateLocalIsochPort`), typically requiring the starting `DCLCommand*` of the NuDCL program (obtained via `IOFireWireNuDCLPoolInterface::GetProgram()`) during creation.
-    *   **Interaction with NuDCL:**es common problems developers might encounter.
-    *   **Association:** This interface is directly associated with a specific NuDCL program during its creation. It holds the context for executing that program.
-    *   **Dynamic Modification/Updates:** The crucial `Notify()` method resides on this interface. You call `Notify()` on the *port* to signal that NuDCL commands (managed by the pool) have been modified in memory (`kFWDCLModifyNotification`) or that their status/timestamp needs to be refreshed from the hardware (`kFWDCLUpdateNotification`).
-    *   **Lifecycle:** Needs to be properly stopped (via the channel) and released (`Release()`). Provides the `SetFinalizeCallback()` method to ensure all operations are complete before final cleanup.
-
-## `IOFireWireIsochChannelInterface` {#93-iofirewireisochchannelinterface}
-
-*   **Role:** Represents and manages a specific isochronous **channel** (0
+**Pseudocode:**
+
+```pseudocode
+// --- Initialization ---
+LET FirstDCL = NULL
+LET LastDCL = NULL
+LET PreviousDCL = NULL
+
+// --- Program Creation Loop ---
+FOR group = 0 TO NumGroups - 1
+    // Create/prepare metadata structure for this group (GroupInfo[group])
+    // Store 'group' index within GroupInfo[group]
+
+    FOR packet = 0 TO PacketsPerGroup - 1
+        // 1. Define the current DCL command (Receive Packet)
+        COMMAND CurrentDCL : RECEIVE_PACKET
+
+        // 2. Configure Buffers (Scatter/Gather List)
+        SET CurrentDCL.Buffers = [
+            { address: IsochHdrPtr(group, packet), length: IsochHeaderSize },
+            { address: CIPHdrPtr(group, packet),   length: CIPHeaderSize },
+            { address: DataPtr(group, packet),     length: PacketDataSize }
+        ]
+        // Inform driver we expect 4 header bytes (even though buffers are explicit)
+        SET CurrentDCL.ReceiveHeaderSize = 4
+
+        // 3. Configure Timestamping
+        SET CurrentDCL.TimestampPointer = TimestampPtr(group, packet)
+
+        // 4. Configure Flags
+        SET CurrentDCL.Flags = DefaultFlags // (e.g., Dynamic | UpdateBeforeCallback)
+
+        // 5. Configure Callback (Conditionally)
+        // Check if this is the last packet of a group triggering a callback
+        IF (packet == PacketsPerGroup - 1) AND ((group + 1) MOD CallbackInterval == 0) THEN
+            SET CurrentDCL.Callback = HandleGroupComplete // Function to call
+            SET CurrentDCL.Refcon = GroupInfo[group]       // Pass group context to callback
+        ELSE
+            SET CurrentDCL.Callback = NULL                 // No callback for this DCL
+            SET CurrentDCL.Refcon = NULL                   // No specific context needed
+        ENDIF
+
+        // 6. Configure Linking (Sequential Build & Update Tracking)
+        IF PreviousDCL IS NOT NULL THEN
+            // Link the previous command to this one (standard flow)
+            SET PreviousDCL.BRANCH = CurrentDCL // Explicitly set branch to next
+        ENDIF
+
+        // 7. Track First and Last DCLs
+        IF FirstDCL IS NULL THEN
+            SET FirstDCL = CurrentDCL // Capture the very first command
+        ENDIF
+        SET LastDCL = CurrentDCL // Update pointer to the most recently created command
+
+        // 8. Prepare for next iteration
+        SET PreviousDCL = CurrentDCL
+
+    ENDFOR // End packet loop
+ENDFOR // End group loop
+
+// --- Loop Closure (Fixup) ---
+// This crucial step makes the program circular.
+// It's done *after* all DCLs are allocated and configured,
+// and requires notifying the associated IOFireWireLocalIsochPort.
+IF LastDCL IS NOT NULL AND FirstDCL IS NOT NULL THEN
+    SET LastDCL.BRANCH = FirstDCL // Make the last DCL jump back to the first
+    // In real code: Call port->Notify(kFWDCLModifyNotification, &LastDCL, 1)
+ENDIF
+
+// --- End of Program Definition ---
+
+// --- Callback Handler Logic (Conceptual) ---
+FUNCTION HandleGroupComplete(Refcon, ExecutedDCL)
+    // ExecutedDCL is the specific DCL command that had the callback attached
+    // Refcon contains the pointer to GroupInfo for the completed group
+
+    LET GroupInfo = Refcon // Cast Refcon to the relevant GroupInfo structure
+    LET GroupIndex = GroupInfo.groupIndex
+
+    // Optional: If timestamp/status updates were configured and notified,
+    //           read the updated values from the relevant pointers now.
+    // Read TimestampPtr(GroupIndex, PacketsPerGroup - 1)
+    // Read StatusPtr(GroupIndex, PacketsPerGroup - 1) // Assuming status was set too
+
+    // Main Action: Notify the application layer that data for 'GroupIndex' is ready
+    CALL ClientDataReadyCallback(GroupIndex, GroupInfo)
+
+    // Optional: Implement buffer recycling logic here if necessary,
+    //           which would involve modifying other DCL commands (e.g., SetDCLRanges)
+    //           and calling port->Notify(kFWDCLModifyNotification, ...).
+ENDFUNCTION
+```
+
+## A.3 Summary
+
+This pseudocode demonstrates the construction of a common isochronous receive pattern using NuDCL principles:
+
+
+
+- Sequential allocation automatically links commands.
+- Scatter/gather lists (SET CurrentDCL.Buffers) define complex receive targets.
+- Explicit branching (SET LastDCL.BRANCH = FirstDCL) creates loops.
+- Callbacks (SET CurrentDCL.Callback) provide notification points.
+- Reference constants (SET CurrentDCL.Refcon) pass context to callbacks.
+- Timestamping (SET CurrentDCL.TimestampPointer) enables precise timing capture (requiring subsequent updates).
+- The necessity of a separate "fixup" step involving port notification for dynamic changes (like loop closure) is highlighted.
